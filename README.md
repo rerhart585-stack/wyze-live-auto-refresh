@@ -9,9 +9,21 @@ A Windows Python monitor for Wyze Web View. It checks up to nine camera tiles, a
 
 ## Setup on Windows
 
+![Windows setup overview showing the software, project files, Python packages, and launch steps](docs/wyze-windows-setup.png)
+
+The graphic shows the overall setup. Follow the commands below to install the repository’s packages in a virtual environment, which keeps them in a folder dedicated to this project.
+
+### 1. Install the required software
+
 Install Google Chrome, Python 3.8 through 3.12, and the Tesseract OCR executable with English language data. The Python package `pytesseract` calls the installed Tesseract program.
 
-Open PowerShell in the folder containing the script. These commands use Python 3.8. Substitute your installed version, such as `-3.12`, if needed.
+### 2. Open PowerShell in the project folder
+
+In File Explorer, open the folder containing `WyzeLiveAutoRefresh.py`. Click the address bar, type `powershell`, and press **Enter**.
+
+### 3. Install packages and copy the example settings
+
+Run each line in PowerShell. These commands use Python 3.8. Substitute your installed version, such as `-3.12`, if needed.
 
 ```powershell
 py -3.8 -m venv .venv
@@ -19,7 +31,11 @@ py -3.8 -m venv .venv
 Copy-Item WyzeLiveAutoRefresh.example.json WyzeLiveAutoRefresh.json
 ```
 
-Open `WyzeLiveAutoRefresh.json` and check `tesseract_path` and `chrome.profile_path`. Use a dedicated Chrome profile directory, such as the example path, and close any other Chrome windows using that directory. You can keep the authentication fields blank and sign in manually in the Chrome window launched by the script. To enable automatic form filling, add your email and password to the local JSON file. These values are stored as plain text.
+Open `WyzeLiveAutoRefresh.json` in Notepad and check `tesseract_path` and `chrome.profile_path`. Use a dedicated Chrome profile directory, such as the example path, and close any other Chrome windows using that directory. You can keep the authentication fields blank and sign in manually in the Chrome window launched by the script. To enable automatic form filling, add your email and password to the local JSON file. These values are stored as plain text.
+
+### 4. Start the monitor
+
+In the same PowerShell window, run the following command.
 
 ```powershell
 .\.venv\Scripts\python.exe WyzeLiveAutoRefresh.py
