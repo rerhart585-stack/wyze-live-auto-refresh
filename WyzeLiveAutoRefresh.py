@@ -82,7 +82,7 @@ logging.basicConfig(filename=str(BASE_DIR / CFG['logs']['monitor']),
                     level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(message)s')
 pytesseract.pytesseract.tesseract_cmd = CFG['tesseract_path']
-ERROR_PHRASES = tuple(CFG['error_phrases'])
+ERROR_PHRASES = tuple(dict.fromkeys(['device is offline', 'offline', 'web connection failed'] + [re.sub(r'\s+', ' ', p).lower().strip() for p in CFG['error_phrases'] if p.strip()]))
 
 
 def log(message):
@@ -353,8 +353,20 @@ def get_tiles(browser, screenshot):
         if rect[2]<=rect[0] or rect[3]<=rect[1]: continue
         score=abs(cx-(left+col*(cw+gx)+cw/2))/cw+abs(cy-(top+row*(ch+gy)+ch/2))/ch
         if idx not in slots or score<slots[idx][0]: slots[idx]=(score,rect)
-    return [(name,*(slots[i][1] if i in slots else (0,0,0,0)))
-            for i,name in enumerate(POSITION_NAMES)]
+    # Infer missing tile bounds from the visible media in the same grid.
+    # These fallback regions are used for OCR only, not freeze detection.
+    fallback = []
+    for i, name in enumerate(POSITION_NAMES):
+        row, col = divmod(i, 3)
+        if i in slots:
+            rect = slots[i][1]
+        else:
+            x, y = left + col*(cw+gx), top + row*(ch+gy)
+            rect = (max(0,int(x)), max(0,int(y)), min(w,int(x+cw)), min(h,int(y+ch)))
+        fallback.append((name, *rect))
+    actual = [(name, *(slots[i][1] if i in slots else (0,0,0,0)))
+              for i,name in enumerate(POSITION_NAMES)]
+    return actual, fallback
 
 
 def normalize(text):
@@ -372,20 +384,22 @@ def detect_html_errors(browser):
       function walk(root) {
         for (const el of root.querySelectorAll('*')) {
           if (el.shadowRoot) walk(el.shadowRoot);
-          if (el.children.length || !el.textContent) continue;
+          if (!el.textContent) continue;
           const r = el.getBoundingClientRect();
           const s = getComputedStyle(el);
           if (!r.width || !r.height || s.visibility === 'hidden' || s.display === 'none') continue;
-          const txt = el.textContent.toLowerCase().replace(/\s+/g,' ').trim();
-          const phrase = phrases.find(p => txt.includes(p));
+          if (r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) continue;
+           const txt = (el.innerText || el.textContent).toLowerCase().replace(/\s+/g,' ').trim();
+           if (txt.length > 240 || r.width > innerWidth * 0.65 || r.height > innerHeight * 0.55) continue;
+          const phrase = phrases.find(p => txt.includes(p.toLowerCase()));
           if (phrase) {
             const key = phrase + ':' + Math.round(r.x/20) + ':' + Math.round(r.y/20);
-            if (!seen.has(key)) { seen.add(key); matches.push({phrase, x:r.x, y:r.y}); }
+            if (!seen.has(key)) { seen.add(key); matches.push({phrase, x:r.x+r.width/2, y:r.y+r.height/2, area:r.width*r.height}); }
           }
         }
       }
       walk(document);
-      return matches;
+      return matches.sort((a,b) => a.area-b.area);
     ''', list(ERROR_PHRASES))
 
 
@@ -431,14 +445,21 @@ def ocr_tile_errors(browser, screenshot, tiles):
         gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
         gray = cv2.resize(gray, None, fx=CFG['ocr']['tile_scale'], fy=CFG['ocr']['tile_scale'], interpolation=cv2.INTER_CUBIC)
         match = None
-        for variant in (gray, cv2.bitwise_not(gray)):
+        h, w = gray.shape
+        center = gray[int(h*.20):int(h*.80), int(w*.08):int(w*.92)]
+        badge = gray[:max(1,int(h*.22)), int(w*.70):]
+        variants = []
+        for region in (center, badge, gray):
+            if region.size:
+                variants.extend((region, cv2.bitwise_not(region)))
+        for variant in variants:
             for psm in CFG['ocr']['tile_psm']:
                 try:
                     text = normalize(pytesseract.image_to_string(variant, config='--psm {}'.format(psm)))
                 except Exception as exc:
                     log('OCR error: {}'.format(exc))
                     break
-                match = next((phrase for phrase in ERROR_PHRASES if phrase.lower() in text), None)
+                match = next((phrase for phrase in ERROR_PHRASES if re.search(r'\b' + re.escape(phrase) + r'\b', text)), None)
                 if match:
                     break
             if match:
@@ -500,10 +521,10 @@ class TimestampWatchdog:
                         state['last_change'] = now
                         state['image'] = current.copy()
             stalled = int(now - state['last_change'])
-            if not tile.size:
-                status = 'NOT VISIBLE'
-            elif name in errors:
+            if name in errors:
                 status = 'ERROR: ' + errors[name]
+            elif not tile.size:
+                status = 'NOT VISIBLE'
             elif stalled >= CFG['frozen_seconds']:
                 status = 'FROZEN'
             elif current is None:
@@ -614,18 +635,22 @@ def main():
                     if screenshot is None:
                         raise ValueError('Cannot decode screenshot')
                     html_errors = detect_html_errors(browser)
-                    tiles = get_tiles(browser, screenshot)
-                    ocr_errors = ocr_tile_errors(browser, screenshot, tiles)
+                    tiles, scan_tiles = get_tiles(browser, screenshot)
+                    viewport = browser.execute_script('return [innerWidth, innerHeight]')
+                    sx = screenshot.shape[1] / viewport[0]
+                    sy = screenshot.shape[0] / viewport[1]
+                    ocr_errors = ocr_tile_errors(browser, screenshot, scan_tiles)
                     camera_errors = {name: phrase for name, phrase, center in ocr_errors}
                     named_html = []
                     for err in html_errors:
-                        name = next((n for n, x1, y1, x2, y2 in tiles
-                                     if x1 <= err['x'] < x2 and y1 <= err['y'] < y2), None)
+                        name = next((n for n, x1, y1, x2, y2 in scan_tiles
+                                     if x1 <= err['x']*sx < x2 and y1 <= err['y']*sy < y2), None)
                         if name is not None:
                             camera_errors[name] = err['phrase']
                         named_html.append((name, err))
                     frozen_reason = watchdog.check(browser, screenshot, camera_errors, tiles)
                     if html_errors or ocr_errors:
+                        log('CAMERA ERROR DETECTED: {}'.format(camera_errors or html_errors))
                         if html_errors:
                             name, err = named_html[0]
                             reason = '{}: HTML: {}'.format(name or 'Unmapped camera', err['phrase'])
@@ -633,10 +658,10 @@ def main():
                         else:
                             name, phrase, center = ocr_errors[0]
                             reason = '{}: {}'.format(name, phrase)
-                            point = {'x': center[0], 'y': center[1]}
+                            point = {'x': center[0]/sx, 'y': center[1]/sy}
                         if time.monotonic() < tile_retry_until:
                             log('Waiting for camera-specific recovery: {}'.format(reason))
-                        elif last_tile_issue == reason:
+                        elif last_tile_issue == (name or reason):
                             recovery_until = refresh_page(browser, watchdog,
                                                           'Camera-specific retry failed: ' + reason)
                             last_tile_issue = None
@@ -645,7 +670,7 @@ def main():
                             log('Clicked camera Refresh button: {}'.format(reason))
                             append_log(CFG['logs']['refresh'], '{} | Tile refresh: {}'.format(
                                 datetime.now().strftime('%d/%m/%Y %H:%M:%S'), reason))
-                            last_tile_issue = reason
+                            last_tile_issue = name or reason
                             tile_retry_until = time.monotonic() + CFG['tile_retry_seconds']
                         else:
                             recovery_until = refresh_page(browser, watchdog,
@@ -654,7 +679,7 @@ def main():
                     else:
                         last_tile_issue = None
                         tile_retry_until = 0
-                    if frozen_reason and time.monotonic() >= recovery_until:
+                    if frozen_reason and not (html_errors or ocr_errors) and time.monotonic() >= recovery_until:
                         recovery_until = refresh_page(browser, watchdog, frozen_reason)
                         last_tile_issue = None
                         tile_retry_until = 0
