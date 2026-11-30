@@ -74,6 +74,11 @@ def load_config():
     sidebar.setdefault('enabled', True)
     sidebar.setdefault('match_threshold', 0.88)
     sidebar.setdefault('settle_seconds', 2)
+    cfg.setdefault('blank_screen', {})
+    for k, v in {'seconds':30,'white_threshold':245,'black_threshold':10,'fraction':0.95}.items():
+        cfg['blank_screen'].setdefault(k,v)
+    cfg.setdefault('max_tile_retries',2)
+    cfg.setdefault('max_page_reloads',3)
     return cfg
 
 
@@ -362,6 +367,10 @@ def get_tiles(browser, screenshot):
             rect = slots[i][1]
         else:
             x, y = left + col*(cw+gx), top + row*(ch+gy)
+            same_col = [r for j,(_,r) in slots.items() if j%3==col]
+            same_row = [r for j,(_,r) in slots.items() if j//3==row]
+            if same_col: x = float(np.median([r[0] for r in same_col]))
+            if same_row: y = float(np.median([r[1] for r in same_row]))
             rect = (max(0,int(x)), max(0,int(y)), min(w,int(x+cw)), min(h,int(y+ch)))
         fallback.append((name, *rect))
     actual = [(name, *(slots[i][1] if i in slots else (0,0,0,0)))
@@ -403,7 +412,7 @@ def detect_html_errors(browser):
     ''', list(ERROR_PHRASES))
 
 
-def click_tile_refresh(browser, point):
+def click_tile_refresh(browser, point, bounds):
     """Click the nearest visible Refresh button inside the error's camera card.
 
     Never click a global browser/page refresh button by accident.
@@ -412,19 +421,22 @@ def click_tile_refresh(browser, point):
       const pt = arguments[0];
       const settings = arguments[1];
       const candidates = [];
+       const bounds = arguments[2];
       function walk(root) {
         for (const el of root.querySelectorAll('*')) {
           if (el.shadowRoot) walk(el.shadowRoot);
           const t = (el.innerText || el.textContent || '').trim();
-          if (t !== settings.refresh_button_text) continue;
+          if (t.toLowerCase() !== settings.refresh_button_text.toLowerCase()) continue;
           const r = el.getBoundingClientRect();
           if (r.width < settings.min_button_width || r.height < settings.min_button_height) continue;
           const s = getComputedStyle(el);
           if (s.display === 'none' || s.visibility === 'hidden') continue;
           const button = el.closest('button,[role="button"]') || el;
           const b = button.getBoundingClientRect();
-          const distance = Math.hypot((b.x+b.width/2)-pt.x, (b.y+b.height/2)-pt.y);
-          if (distance < settings.refresh_max_distance) candidates.push({button, distance});
+          if (b.x+b.width/2 < bounds[0] || b.x+b.width/2 >= bounds[2] || b.y+b.height/2 < bounds[1] || b.y+b.height/2 >= bounds[3]) continue;
+           if (button.disabled) continue;
+           const distance = Math.hypot((b.x+b.width/2)-pt.x, (b.y+b.height/2)-pt.y);
+          candidates.push({button, distance});
         }
       }
       walk(document);
@@ -432,7 +444,7 @@ def click_tile_refresh(browser, point):
       if (!candidates.length) return false;
       candidates[0].button.click();
       return true;
-    ''', point, CFG['html'])
+    ''', point, CFG['html'], bounds)
 
 
 def ocr_tile_errors(browser, screenshot, tiles):
@@ -455,7 +467,7 @@ def ocr_tile_errors(browser, screenshot, tiles):
         for variant in variants:
             for psm in CFG['ocr']['tile_psm']:
                 try:
-                    text = normalize(pytesseract.image_to_string(variant, config='--psm {}'.format(psm)))
+                    text = normalize(pytesseract.image_to_string(variant, config='--psm {}'.format(psm), timeout=3))
                 except Exception as exc:
                     log('OCR error: {}'.format(exc))
                     break
@@ -489,10 +501,35 @@ class TimestampWatchdog:
     def __init__(self):
         self.states = {}
         self.last_status = 0
+        self.blank_since = {}
 
     def reset(self):
         self.states.clear()
         self.last_status = 0
+        self.blank_since = {}
+
+    def blank_errors(self, screenshot, tiles):
+        now = time.monotonic()
+        cfg = CFG['blank_screen']
+        errors = {}
+        for name,x1,y1,x2,y2 in tiles:
+            tile = screenshot[y1:y2,x1:x2]
+            h,w = tile.shape[:2]
+            roi = tile[int(h*.25):int(h*.85),int(w*.08):int(w*.92)]
+            kind = None
+            if roi.size:
+                if np.mean(np.all(roi >= cfg['white_threshold'],axis=2)) >= cfg['fraction']:
+                    kind = 'blank white feed'
+                elif np.mean(np.all(roi <= cfg['black_threshold'],axis=2)) >= cfg['fraction']:
+                    kind = 'blank black feed'
+            if kind is None:
+                self.blank_since.pop(name,None)
+                continue
+            previous, start = self.blank_since.get(name,(kind,now))
+            if previous != kind: start = now
+            self.blank_since[name] = (kind,start)
+            if now-start >= cfg['seconds']: errors[name] = kind
+        return errors
 
     def check(self, browser, screenshot, errors, tiles):
         now = time.monotonic()
@@ -539,11 +576,11 @@ class TimestampWatchdog:
                 log('{:<30} | {:<25} | unchanged={:>4}s | pixel_change={:.3f}%'.format(
                     name, status, stalled, fraction * 100))
             if tile.size and stalled >= CFG['frozen_seconds'] and name not in errors:
-                frozen.append('{}: timestamp region unchanged or missing for {}s'.format(name, stalled))
+                frozen.append(name)
         if report:
             log('===================================')
             self.last_status = now
-        return '; '.join(frozen) if frozen else None
+        return frozen
 
 
 def refresh_page(browser, watchdog, reason):
@@ -564,8 +601,9 @@ def main():
     browser = None
     watchdog = TimestampWatchdog()
     # After a camera-specific refresh, allow 30 seconds before trying again.
-    tile_retry_until = 0
-    last_tile_issue = None
+    retries = {}
+    page_reloads = 0
+    healthy_since = None
     auth_failures = 0
     auth_retry_after = 0
     last_auth_status = 0
@@ -605,8 +643,7 @@ def main():
                     if not logged_in and state != 'portal':
                         browser = restart_browser(browser, watchdog, 'Login attempt did not complete')
                         logged_in = login_if_needed(browser)
-                    last_tile_issue = None
-                    tile_retry_until = 0
+                    retries.clear()
                     watchdog.reset()
                     if logged_in:
                         auth_failures = 0
@@ -619,8 +656,7 @@ def main():
                     recovery_until = time.monotonic() + CFG['recovery_seconds']
                     continue
                 if state == 'other' and collapse_sidebar(browser, watchdog):
-                    last_tile_issue = None
-                    tile_retry_until = 0
+                    retries.clear()
                     recovery_until = time.monotonic() + CFG['recovery_seconds']
                     time.sleep(CFG['check_seconds'])
                     continue
@@ -639,50 +675,60 @@ def main():
                     viewport = browser.execute_script('return [innerWidth, innerHeight]')
                     sx = screenshot.shape[1] / viewport[0]
                     sy = screenshot.shape[0] / viewport[1]
-                    ocr_errors = ocr_tile_errors(browser, screenshot, scan_tiles)
-                    camera_errors = {name: phrase for name, phrase, center in ocr_errors}
-                    named_html = []
+                    camera_errors = {}
                     for err in html_errors:
-                        name = next((n for n, x1, y1, x2, y2 in scan_tiles
-                                     if x1 <= err['x']*sx < x2 and y1 <= err['y']*sy < y2), None)
-                        if name is not None:
-                            camera_errors[name] = err['phrase']
-                        named_html.append((name, err))
-                    frozen_reason = watchdog.check(browser, screenshot, camera_errors, tiles)
-                    if html_errors or ocr_errors:
-                        log('CAMERA ERROR DETECTED: {}'.format(camera_errors or html_errors))
-                        if html_errors:
-                            name, err = named_html[0]
-                            reason = '{}: HTML: {}'.format(name or 'Unmapped camera', err['phrase'])
-                            point = {'x': err['x'], 'y': err['y']}
-                        else:
-                            name, phrase, center = ocr_errors[0]
-                            reason = '{}: {}'.format(name, phrase)
-                            point = {'x': center[0]/sx, 'y': center[1]/sy}
-                        if time.monotonic() < tile_retry_until:
-                            log('Waiting for camera-specific recovery: {}'.format(reason))
-                        elif last_tile_issue == (name or reason):
-                            recovery_until = refresh_page(browser, watchdog,
-                                                          'Camera-specific retry failed: ' + reason)
-                            last_tile_issue = None
-                            tile_retry_until = 0
-                        elif click_tile_refresh(browser, point):
-                            log('Clicked camera Refresh button: {}'.format(reason))
-                            append_log(CFG['logs']['refresh'], '{} | Tile refresh: {}'.format(
-                                datetime.now().strftime('%d/%m/%Y %H:%M:%S'), reason))
-                            last_tile_issue = name or reason
-                            tile_retry_until = time.monotonic() + CFG['tile_retry_seconds']
-                        else:
-                            recovery_until = refresh_page(browser, watchdog,
-                                                          'No camera Refresh button: ' + reason)
-                            last_tile_issue = None
+                        for name,x1,y1,x2,y2 in scan_tiles:
+                            if x1 <= err['x']*sx < x2 and y1 <= err['y']*sy < y2:
+                                camera_errors[name] = err['phrase']
+                                break
+                    # OCR only tiles not already diagnosed by DOM.
+                    for name,phrase,center in ocr_tile_errors(browser,screenshot,
+                            [t for t in scan_tiles if t[0] not in camera_errors]):
+                        camera_errors[name] = phrase
+                    for name,phrase in watchdog.blank_errors(screenshot,scan_tiles).items():
+                        camera_errors.setdefault(name,phrase)
+                    frozen = watchdog.check(browser,screenshot,camera_errors,scan_tiles)
+                    for name in frozen:
+                        camera_errors.setdefault(name,'frozen timestamp')
+                    now = time.monotonic()
+                    for name in list(retries):
+                        if name not in camera_errors and now >= retries[name][1]:
+                            del retries[name]
+                    if not camera_errors and not retries and not watchdog.blank_since:
+                        # Reset escalation only after a sustained healthy interval.
+                        if all(now-v['last_change'] < CFG['frozen_seconds'] for v in watchdog.states.values()):
+                            if healthy_since is None: healthy_since = now
+                            if now-healthy_since >= CFG['frozen_seconds']: page_reloads = 0
                     else:
-                        last_tile_issue = None
-                        tile_retry_until = 0
-                    if frozen_reason and not (html_errors or ocr_errors) and time.monotonic() >= recovery_until:
-                        recovery_until = refresh_page(browser, watchdog, frozen_reason)
-                        last_tile_issue = None
-                        tile_retry_until = 0
+                        healthy_since = None
+                    reload_reasons = []
+                    for name,x1,y1,x2,y2 in scan_tiles:
+                        if name not in camera_errors: continue
+                        reason = name + ': ' + camera_errors[name]
+                        attempts, deadline = retries.get(name,(0,0))
+                        if now < deadline: continue
+                        if attempts >= CFG['max_tile_retries']:
+                            reload_reasons.append(reason + ' (retry limit)')
+                            continue
+                        bounds = [x1/sx,y1/sy,x2/sx,y2/sy]
+                        point = {'x':(x1+x2)/2/sx,'y':(y1+y2)/2/sy}
+                        if click_tile_refresh(browser,point,bounds):
+                            log('TILE REFRESH: {} attempt {}'.format(reason,attempts+1))
+                            append_log(CFG['logs']['refresh'], reason)
+                            retries[name] = (attempts+1,time.monotonic()+CFG['tile_retry_seconds'])
+                        else:
+                            reload_reasons.append(reason + ' (no tile Refresh button)')
+                    if reload_reasons:
+                        reason = '; '.join(reload_reasons)
+                        if page_reloads >= CFG['max_page_reloads']:
+                            browser = restart_browser(browser,watchdog,reason)
+                            page_reloads = 0
+                            recovery_until = time.monotonic()+CFG['recovery_seconds']
+                        else:
+                            recovery_until = refresh_page(browser,watchdog,reason)
+                            page_reloads += 1
+                        retries.clear()
+                        healthy_since = None
             except Exception as exc:
                 log('Monitoring error: {}'.format(exc))
             time.sleep(CFG['check_seconds'])
@@ -698,3 +744,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

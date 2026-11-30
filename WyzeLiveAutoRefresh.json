@@ -2,11 +2,11 @@
   "url": "https://my.wyze.com/home",
   "check_seconds": 10,
   "frozen_seconds": 300,
-  "unreadable_seconds": 300,
-  "min_ocr_misses": 3,
   "recovery_seconds": 60,
   "status_seconds": 60,
   "tile_retry_seconds": 30,
+  "max_tile_retries": 2,
+  "max_page_reloads": 3,
   "window": {
     "width": 1400,
     "height": 1020,
@@ -20,67 +20,70 @@
   },
   "tesseract_path": "C:/Program Files/Tesseract-OCR/tesseract.exe",
   "grid": {
-    "columns": 2,
-    "rows": 2,
-    "names": [
-      "Camera 1",
-      "Camera 2",
-      "Camera 3",
-      "Camera 4"
-    ],
-    "left": 0.0,
-    "right": 1.0,
-    "top": 0.0,
-    "bottom": 1.0,
-    "gap_x": 0.0,
-    "gap_y": 0.0
+    "columns": 3,
+    "rows": 3,
+    "names": [],
+    "left": 0.08,
+    "right": 0.95,
+    "top": 0.19,
+    "bottom": 0.99,
+    "gap_x": 0.009,
+    "gap_y": 0.013,
+    "camera_card_selector": "",
+    "camera_name_selector": ""
   },
   "error_phrases": [
-    "camera is offline",
-    "connection failed"
+    "device is offline",
+    "camera offline",
+    "web connection failed",
+    "connection failed",
+    "failed to connect",
+    "submit a log",
+    "check your internet connection"
   ],
   "ocr": {
     "tile_scale": 2,
     "tile_psm": [
       6,
       11
-    ],
-    "min_tile_height": 80,
-    "min_tile_width": 100,
-    "timestamp_crop_top": 0.7,
-    "timestamp_crop_left": 0.6,
-    "timestamp_scale": 3,
-    "timestamp_psm": 6,
-    "timestamp_whitelist": "0123456789:.",
-    "clock_max_forward_seconds": 3600
+    ]
   },
   "html": {
     "refresh_button_text": "Refresh",
-    "min_button_width": 30,
+    "min_button_width": 35,
     "min_button_height": 15,
-    "refresh_max_distance": 400
+    "refresh_max_distance": 250
   },
   "logs": {
-    "monitor": "wyze_monitor.log",
-    "refresh": "wyze_refresh.log",
-    "console": "wyze_console.log"
+    "monitor": "WyzeMonitorLog.txt",
+    "refresh": "WyzeRefreshLog.txt",
+    "console": "WyzeConsoleLog.txt"
   },
-  "auth_callback_fragment": "auth.wyze.com/callback",
+  "auth_callback_fragment": "/auth/callback",
   "authentication": {
     "email": "rerhart585@gmail.com",
-    "password": "",
-    "login_url_fragment": "auth.wyze.com/login",
-    "max_attempts": 2,
-    "login_timeout_seconds": 45,
-    "restart_delay_seconds": 10,
-    "retry_cooldown_seconds": 300,
-    "email_selector": "input[type=\"email\"]",
-    "password_selector": "input[type=\"password\"]",
-    "submit_selector": "button[type=\"submit\"]"
+    "password": "Ilmlb-1234"
   },
   "sidebar": {
     "enabled": true,
     "match_threshold": 0.88,
     "settle_seconds": 2
+  },
+  "timestamp_pixels": {
+    "crop_top": 0.9,
+    "crop_left": 0.55,
+    "crop_bottom": 1,
+    "crop_right": 1,
+    "pixel_threshold": 15,
+    "min_changed_fraction": 0.001,
+    "bright_threshold": 180,
+    "bright_only": false,
+    "save_debug_crops": false
+  },
+  "blank_screen": {
+    "seconds": 30,
+    "white_threshold": 245,
+    "black_threshold": 10,
+    "fraction": 0.95
   }
 }
