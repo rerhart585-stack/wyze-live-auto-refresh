@@ -61,8 +61,8 @@
   },
   "auth_callback_fragment": "/auth/callback",
   "authentication": {
-    "email": "rerhart585@gmail.com",
-    "password": "Ilmlb-1234"
+    "email": "",
+    "password": ""
   },
   "sidebar": {
     "enabled": true,
