@@ -4,6 +4,9 @@
 # All adjustable settings are in WyzeLiveAutoRefresh.json beside this script.
 # Python 3.8+, Selenium 4, OpenCV, numpy, pytesseract
 # =============================================================================
+import os
+os.environ["OMP_THREAD_LIMIT"] = "1"
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import json
 import logging
@@ -79,6 +82,12 @@ def load_config():
         cfg['blank_screen'].setdefault(k,v)
     cfg.setdefault('max_tile_retries',2)
     cfg.setdefault('max_page_reloads',3)
+    ocr = cfg['ocr']
+    for k, v in {'enabled': True, 'timeout_seconds': 5, 'retry_seconds': 30,
+                 'max_consecutive_failures': 3, 'cooldown_seconds': 120,
+                 'page_segmentation_mode': 6, 'language': 'eng',
+                 'tile_scale': 1.5, 'max_image_width': 640}.items():
+        ocr.setdefault(k, v)
     return cfg
 
 
@@ -145,7 +154,7 @@ def auth_page_state(browser):
         pass
     if 'auth.wyze.com' in url:
         return 'auth_pending', url
-    return 'other', url
+    return ('dashboard_url' if '/home' in url and 'my.wyze.com' in url else 'other'), url
 
 
 def on_login_page(browser):
@@ -162,14 +171,14 @@ def login_if_needed(browser):
             button.click()
             WebDriverWait(browser, auth['login_timeout_seconds']).until(
                 lambda d: on_login_page(d) or (
-                    auth_page_state(d)[0] == 'other' and
+                    auth_page_state(d)[0] == 'dashboard_url' and
                     '/home' in d.current_url.lower()))
             log('PORTAL LOGIN: navigation completed')
         except (TimeoutException, WebDriverException) as exc:
             log('PORTAL LOGIN ERROR: {}'.format(type(exc).__name__))
             return False
     if not on_login_page(browser):
-        return auth_page_state(browser)[0] == 'other'
+        return auth_page_state(browser)[0] == 'dashboard_url'
     if not auth['email'] or not auth['password']:
         log('LOGIN ERROR: Add authentication.email and authentication.password to JSON')
         return False
@@ -447,38 +456,94 @@ def click_tile_refresh(browser, point, bounds):
     ''', point, CFG['html'], bounds)
 
 
-def ocr_tile_errors(browser, screenshot, tiles):
-    """OCR each tile; return its name and a match when an offline error is visible."""
-    errors = []
-    for name, x1, y1, x2, y2 in tiles:
-        tile = screenshot[y1:y2, x1:x2]
-        if tile.size == 0:
+def scan_ocr(name, tile):
+    """One bounded OCR invocation; no Selenium calls in this worker."""
+    cfg = CFG['ocr']
+    gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    # Include center error text and upper-right offline badge in one image.
+    center = gray[int(h*.18):max(int(h*.82),1), int(w*.05):max(int(w*.95),1)]
+    badge = gray[:max(1,int(h*.23)), int(w*.60):]
+    regions = []
+    for region in (center, badge):
+        if not region.size:
             continue
-        gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
-        gray = cv2.resize(gray, None, fx=CFG['ocr']['tile_scale'], fy=CFG['ocr']['tile_scale'], interpolation=cv2.INTER_CUBIC)
-        match = None
-        h, w = gray.shape
-        center = gray[int(h*.20):int(h*.80), int(w*.08):int(w*.92)]
-        badge = gray[:max(1,int(h*.22)), int(w*.70):]
-        variants = []
-        for region in (center, badge, gray):
-            if region.size:
-                variants.extend((region, cv2.bitwise_not(region)))
-        for variant in variants:
-            for psm in CFG['ocr']['tile_psm']:
-                try:
-                    text = normalize(pytesseract.image_to_string(variant, config='--psm {}'.format(psm), timeout=3))
-                except Exception as exc:
-                    log('OCR error: {}'.format(exc))
-                    break
-                match = next((phrase for phrase in ERROR_PHRASES if re.search(r'\b' + re.escape(phrase) + r'\b', text)), None)
-                if match:
-                    break
-            if match:
-                break
-        if match:
-            errors.append((name, match, ((x1+x2)/2, (y1+y2)/2)))
-    return errors
+        scale = min(float(cfg['tile_scale']), cfg['max_image_width']/region.shape[1])
+        region = cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        if np.median(region) < 128:
+            region = cv2.bitwise_not(region)
+        regions.append(region)
+    if not regions:
+        return None
+    width = max(r.shape[1] for r in regions)
+    padded = [cv2.copyMakeBorder(r, 8, 8, 8, width-r.shape[1]+8,
+                                cv2.BORDER_CONSTANT, value=255) for r in regions]
+    text = normalize(pytesseract.image_to_string(np.vstack(padded),
+        lang=cfg['language'], config='--psm {}'.format(cfg['page_segmentation_mode']),
+        timeout=cfg['timeout_seconds']))
+    return next((phrase for phrase in ERROR_PHRASES
+                 if re.search(r'\b' + re.escape(phrase) + r'\b', text)), None)
+
+
+class OCRWorker:
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.future = None
+        self.pending = None
+        self.generation = 0
+        self.failures = 0
+        self.cooldown = 0
+        self.last_scan = {}
+        self.cursor = 0
+
+    def reset(self):
+        # Discard results from screenshots captured before a recovery.
+        self.generation += 1
+        self.last_scan.clear()
+
+    def poll(self, screenshot, tiles, known_errors):
+        cfg = CFG['ocr']
+        now = time.monotonic()
+        results = {}
+        if self.future is not None and self.future.done():
+            name, generation = self.pending
+            try:
+                phrase = self.future.result()
+                self.failures = 0
+                if phrase and generation == self.generation and name not in known_errors:
+                    log('OCR DETECTED: {}: {}'.format(name, phrase))
+                    results[name] = phrase
+            except Exception as exc:
+                self.failures += 1
+                log('OCR ERROR: {}: {} (consecutive={})'.format(name, exc, self.failures))
+                if self.failures >= cfg['max_consecutive_failures']:
+                    self.cooldown = now + cfg['cooldown_seconds']
+                    self.failures = 0
+                    log('OCR COOLDOWN: {}s; DOM and pixel monitoring remain active'.format(cfg['cooldown_seconds']))
+            self.future = None
+            self.pending = None
+        if not cfg['enabled'] or self.future is not None or now < self.cooldown:
+            return results
+        # Round-robin, at most one outstanding job; never queue screenshots.
+        for offset in range(len(tiles)):
+            i = (self.cursor + offset) % len(tiles)
+            name, x1, y1, x2, y2 = tiles[i]
+            if name in known_errors or name in results:
+                continue
+            if now - self.last_scan.get(name, float('-inf')) < cfg['retry_seconds']:
+                continue
+            tile = screenshot[y1:y2, x1:x2]
+            if not tile.size:
+                continue
+            self.cursor = (i+1) % len(tiles)
+            self.last_scan[name] = now
+            self.pending = (name, self.generation)
+            self.future = self.pool.submit(scan_ocr, name, tile.copy())
+            break
+        return results
+
+    def close(self):
+        self.pool.shutdown(wait=True)
 
 
 def timestamp_image(tile, name):
@@ -575,7 +640,7 @@ class TimestampWatchdog:
             if report:
                 log('{:<30} | {:<25} | unchanged={:>4}s | pixel_change={:.3f}%'.format(
                     name, status, stalled, fraction * 100))
-            if tile.size and stalled >= CFG['frozen_seconds'] and name not in errors:
+            if current is not None and stalled >= CFG['frozen_seconds'] and name not in errors:
                 frozen.append(name)
         if report:
             log('===================================')
@@ -600,6 +665,7 @@ def refresh_page(browser, watchdog, reason):
 def main():
     browser = None
     watchdog = TimestampWatchdog()
+    ocr_worker = OCRWorker()
     # After a camera-specific refresh, allow 30 seconds before trying again.
     retries = {}
     page_reloads = 0
@@ -632,6 +698,7 @@ def main():
                 else:
                     auth_pending_since = None
                 if state in ('login', 'portal'):
+                    ocr_worker.reset()
                     log('LOGIN DETECTED: Wyze authentication required ({})'.format(state))
                     if now < auth_retry_after:
                         log('AUTH COOLDOWN: waiting {}s before another attempt'.format(int(auth_retry_after - now)))
@@ -655,7 +722,8 @@ def main():
                         log('LOGIN RECOVERY: waiting for verification or cooldown')
                     recovery_until = time.monotonic() + CFG['recovery_seconds']
                     continue
-                if state == 'other' and collapse_sidebar(browser, watchdog):
+                if state == 'dashboard_url' and collapse_sidebar(browser, watchdog):
+                    ocr_worker.reset()
                     retries.clear()
                     recovery_until = time.monotonic() + CFG['recovery_seconds']
                     time.sleep(CFG['check_seconds'])
@@ -665,7 +733,7 @@ def main():
                         append_log(CFG['logs']['console'], str(entry))
                 if CFG['auth_callback_fragment'] in browser.current_url:
                     recovery_until = time.monotonic() + CFG['recovery_seconds']
-                elif time.monotonic() >= recovery_until:
+                elif state == 'dashboard_url' and time.monotonic() >= recovery_until:
                     png = browser.get_screenshot_as_png()
                     screenshot = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
                     if screenshot is None:
@@ -681,18 +749,15 @@ def main():
                             if x1 <= err['x']*sx < x2 and y1 <= err['y']*sy < y2:
                                 camera_errors[name] = err['phrase']
                                 break
-                    # OCR only tiles not already diagnosed by DOM.
-                    for name,phrase,center in ocr_tile_errors(browser,screenshot,
-                            [t for t in scan_tiles if t[0] not in camera_errors]):
-                        camera_errors[name] = phrase
-                    for name,phrase in watchdog.blank_errors(screenshot,scan_tiles).items():
+                    for name,phrase in watchdog.blank_errors(screenshot,tiles).items():
                         camera_errors.setdefault(name,phrase)
-                    frozen = watchdog.check(browser,screenshot,camera_errors,scan_tiles)
+                    camera_errors.update(ocr_worker.poll(screenshot, scan_tiles, camera_errors))
+                    frozen = watchdog.check(browser,screenshot,camera_errors,tiles)
                     for name in frozen:
                         camera_errors.setdefault(name,'frozen timestamp')
                     now = time.monotonic()
                     for name in list(retries):
-                        if name not in camera_errors and now >= retries[name][1]:
+                        if name not in camera_errors and now >= retries[name][1] + max(90, CFG['ocr']['retry_seconds'] * 3):
                             del retries[name]
                     if not camera_errors and not retries and not watchdog.blank_since:
                         # Reset escalation only after a sustained healthy interval.
@@ -713,12 +778,15 @@ def main():
                         bounds = [x1/sx,y1/sy,x2/sx,y2/sy]
                         point = {'x':(x1+x2)/2/sx,'y':(y1+y2)/2/sy}
                         if click_tile_refresh(browser,point,bounds):
+                            ocr_worker.reset()
+                            watchdog.states.pop(name, None)
                             log('TILE REFRESH: {} attempt {}'.format(reason,attempts+1))
                             append_log(CFG['logs']['refresh'], reason)
                             retries[name] = (attempts+1,time.monotonic()+CFG['tile_retry_seconds'])
                         else:
                             reload_reasons.append(reason + ' (no tile Refresh button)')
                     if reload_reasons:
+                        ocr_worker.reset()
                         reason = '; '.join(reload_reasons)
                         if page_reloads >= CFG['max_page_reloads']:
                             browser = restart_browser(browser,watchdog,reason)
@@ -735,6 +803,7 @@ def main():
     except KeyboardInterrupt:
         log('Stopped by user')
     finally:
+        ocr_worker.close()
         if browser is not None:
             try:
                 browser.quit()
@@ -744,4 +813,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
