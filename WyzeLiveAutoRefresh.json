@@ -23,62 +23,70 @@
     "columns": 3,
     "rows": 3,
     "names": [],
-    "left": 0.08,
-    "right": 0.95,
-    "top": 0.19,
-    "bottom": 0.99,
-    "gap_x": 0.009,
-    "gap_y": 0.013,
+    "left": 0.06,
+    "right": 1.0,
+    "top": 0.1,
+    "bottom": 1.0,
+    "gap_x": 0.005,
+    "gap_y": 0.005,
     "camera_card_selector": "",
     "camera_name_selector": ""
   },
   "error_phrases": [
     "device is offline",
-    "camera offline",
+    "offline",
     "web connection failed",
-    "connection failed",
+    "failing to connect",
     "failed to connect",
-    "submit a log",
-    "check your internet connection"
+    "submit a log"
   ],
   "ocr": {
-    "tile_scale": 2,
-    "tile_psm": [
-      6,
-      11
-    ]
+    "enabled": true,
+    "timeout_seconds": 5,
+    "retry_seconds": 30,
+    "max_consecutive_failures": 3,
+    "cooldown_seconds": 120,
+    "page_segmentation_mode": 6,
+    "language": "eng",
+    "tile_scale": 1.5,
+    "max_image_width": 640
   },
   "html": {
     "refresh_button_text": "Refresh",
-    "min_button_width": 35,
-    "min_button_height": 15,
-    "refresh_max_distance": 250
+    "min_button_width": 20,
+    "min_button_height": 12
   },
   "logs": {
-    "monitor": "WyzeMonitorLog.txt",
-    "refresh": "WyzeRefreshLog.txt",
-    "console": "WyzeConsoleLog.txt"
+    "monitor": "WyzeMonitor.log",
+    "refresh": "WyzeRefresh.log",
+    "console": "WyzeConsole.log"
   },
   "auth_callback_fragment": "/auth/callback",
   "authentication": {
     "email": "",
-    "password": ""
-  },
-  "sidebar": {
-    "enabled": true,
-    "match_threshold": 0.88,
-    "settle_seconds": 2
+    "password": "",
+    "portal_login_text": "Log in Wyze Web Portal",
+    "login_url_fragment": "auth.wyze.com/login",
+    "max_attempts": 2,
+    "login_timeout_seconds": 45,
+    "restart_delay_seconds": 10,
+    "retry_cooldown_seconds": 300
   },
   "timestamp_pixels": {
     "crop_top": 0.9,
     "crop_left": 0.55,
-    "crop_bottom": 1,
-    "crop_right": 1,
+    "crop_bottom": 1.0,
+    "crop_right": 1.0,
     "pixel_threshold": 15,
     "min_changed_fraction": 0.001,
     "bright_threshold": 180,
     "bright_only": false,
     "save_debug_crops": false
+  },
+  "sidebar": {
+    "enabled": true,
+    "match_threshold": 0.88,
+    "settle_seconds": 2
   },
   "blank_screen": {
     "seconds": 30,
